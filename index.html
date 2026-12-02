@@ -140,7 +140,7 @@
       <div class="shell" style="display: contents">
         <div class="upload-panel">
           <h2>Upload your archive</h2>
-          <p class="panel-copy">Export your activity data from Garmin Connect, then upload the downloaded <strong>.zip</strong> file here.</p>
+          <p class="panel-copy">Export your data from Garmin, then upload the downloaded <strong>.zip</strong> file here. It should contain your <code>UDSFile_*.json</code> daily summary files.</p>
           <label class="dropzone" id="dropzone" for="fileInput">
             <div class="dropzone-inner">
               <div class="upload-icon" aria-hidden="true">
@@ -160,6 +160,7 @@
           <div class="price-row"><span>High-resolution PNG</span><strong class="price">£12</strong></div>
           <button id="generatePreview" type="button" disabled>Generate preview</button>
           <a id="checkoutLink" class="button secondary" href="#" style="display:none" target="_blank" rel="noopener">Pay securely with Stripe</a>
+          <button id="downloadHighRes" class="secondary" type="button" style="display:none">Download full-resolution PNG</button>
         </div>
       </div>
     </section>
@@ -176,53 +177,145 @@
     const STRIPE_PAYMENT_LINK = "https://buy.stripe.com/REPLACE_ME";
 
     // -----------------------------------------------------------------------
-    // PYTHON ARTWORK HOOK
+    // PYTHON ARTWORK
     // -----------------------------------------------------------------------
-    // Replace this sample function with the user's real Python function.
-    // It should return the PNG's image bytes. The JavaScript wrapper passes:
-    //   zip_bytes: bytes containing the uploaded ZIP
-    //   width: desired output width
-    //   height: desired output height
-    // Expected Python result: a bytes object containing PNG data.
-    //
-    // To implement this later, replace PYTHON_ARTWORK_SOURCE below.
+    // Reads the UDSFile_*.json files in the uploaded ZIP and draws a spiral of
+    // resting (cyan) and max (pink) heart rate, one turn per year, with
+    // 1 January at the top. Returns PNG bytes.
+    //   zip_bytes: bytes of the uploaded ZIP
+    //   width, height: output size in pixels
     const PYTHON_ARTWORK_SOURCE = `
 import io
-from PIL import Image, ImageDraw
+import json
+import math
+import zipfile
+from datetime import datetime
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+def _read_hr_rows(zip_bytes):
+    """Read daily heart-rate records from the UDSFile_*.json files in the ZIP."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(bytes(zip_bytes)))
+    except zipfile.BadZipFile:
+        raise ValueError("That file is not a valid ZIP archive.")
+
+    names = [
+        n for n in archive.namelist()
+        if not n.startswith("__MACOSX/")
+        and n.split("/")[-1].startswith("UDSFile_")
+        and n.lower().endswith(".json")
+    ]
+    if not names:
+        raise ValueError("No UDSFile_*.json files found inside the ZIP.")
+
+    by_date = {}
+    for name in sorted(names):
+        try:
+            data = json.loads(archive.read(name).decode("utf-8-sig"))
+        except ValueError:
+            continue  # skip unreadable files
+        records = data if isinstance(data, list) else [data]
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            try:
+                date_obj = datetime.strptime(str(rec.get("calendarDate"))[:10], "%Y-%m-%d")
+                resting = float(rec.get("restingHeartRate") or 0)
+                maximum = float(rec.get("maxHeartRate") or 0)
+            except (ValueError, TypeError):
+                continue
+            if resting > 0 and maximum > 0:
+                by_date[date_obj] = (resting, maximum)
+
+    if not by_date:
+        raise ValueError("No resting / max heart-rate data found in the ZIP.")
+
+    dates = sorted(by_date)
+    return dates, [by_date[d][0] for d in dates], [by_date[d][1] for d in dates]
+
+
+def _rolling_average(values, window=7):
+    if len(values) < window:
+        return values
+    out = []
+    for i in range(len(values)):
+        start = max(0, i - window // 2)
+        end = min(len(values), i + window // 2 + 1)
+        out.append(sum(values[start:end]) / (end - start))
+    return out
+
+
+def _spiral_xy(date_obj, min_date, offset_days, hr_value, year_radius=0.002, hr_scale=0.005):
+    """Date + heart rate -> spiral (x, y). 1 January points straight up."""
+    days = (date_obj - min_date).days + offset_days
+    angle = math.pi / 2 - math.radians((days % 365.25) * 360.0 / 365.25)
+    radius = days * year_radius + hr_value * hr_scale
+    return radius * math.cos(angle), radius * math.sin(angle)
+
+
+def _segments(dates, values, min_date, offset_days):
+    """Spiral coordinates, split wherever there is a gap of more than a day."""
+    segments, current = [], []
+    for i, d in enumerate(dates):
+        xy = _spiral_xy(d, min_date, offset_days, values[i])
+        if i > 0 and (d - dates[i - 1]).days > 1 and current:
+            segments.append(current)
+            current = []
+        current.append(xy)
+    if current:
+        segments.append(current)
+    return segments
+
 
 def generate_artwork(zip_bytes, width, height):
-    """SAMPLE ONLY — replace with the real Garmin artwork function."""
-    image = Image.new("RGB", (width, height), "#e8ece7")
-    draw = ImageDraw.Draw(image)
+    dates, resting, maximum = _read_hr_rows(zip_bytes)
+    resting = _rolling_average(resting)
+    maximum = _rolling_average(maximum)
 
-    # Simple placeholder route-inspired lines.
-    points = []
-    for i in range(18):
-        x = int(width * (0.08 + i * 0.052))
-        y = int(height * (0.68 - i * 0.025 + (i % 4) * 0.045))
-        points.append((x, y))
+    min_date = dates[0]
+    # Days between 1 January of the first year and the first reading, so the
+    # spiral is anchored with 1 January at the top.
+    offset_days = (min_date - datetime(min_date.year, 1, 1)).days
 
-    draw.line(points, fill="#31564d", width=max(3, width // 250), joint="curve")
-    for x, y in (points[3], points[8], points[14]):
-        r = max(7, width // 160)
-        draw.ellipse((x-r, y-r, x+r, y+r), fill="#91a69f", outline="#31564d", width=max(2, width // 300))
+    bg = "#0a0a0a"
+    dpi = 100
+    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor=bg)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_facecolor(bg)
 
-    output = io.BytesIO()
-    image.save(output, format="PNG", dpi=(300, 300))
-    return output.getvalue()
+    # Line weight scales with image size so preview and hi-res look the same.
+    line_px = max(1.2, 0.0015 * min(width, height))
+    lw = line_px * 72.0 / dpi
+
+    for values, colour in ((resting, "#00d4ff"), (maximum, "#ff006e")):
+        for seg in _segments(dates, values, min_date, offset_days):
+            xs, ys = zip(*seg)
+            ax.plot(xs, ys, color=colour, linewidth=lw, alpha=0.9)
+
+    ax.set_aspect("equal")
+    ax.margins(0.03)
+    ax.axis("off")
+
+    out = io.BytesIO()
+    fig.savefig(out, format="png", dpi=dpi, facecolor=bg, edgecolor="none",
+                pil_kwargs={"dpi": (300, 300)})
+    plt.close(fig)
+    return out.getvalue()
 `;
 
     let pyodide = null;
     let uploadedZipBytes = null;
-    let uploadedFileName = "garmin-artwork.zip";
-    let previewDataUrl = null;
-    let highResolutionBytes = null;
 
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
     const fileName = document.getElementById("fileName");
     const generateButton = document.getElementById("generatePreview");
     const checkoutLink = document.getElementById("checkoutLink");
+    const downloadHighResButton = document.getElementById("downloadHighRes");
     const statusText = document.getElementById("statusText");
     const watermark = document.getElementById("watermark");
 
@@ -272,14 +365,16 @@ def generate_artwork(zip_bytes, width, height):
       if (pyodide) return pyodide;
       statusText.textContent = "Loading Python…";
       pyodide = await loadPyodide({ indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/" });
-      await pyodide.loadPackage("micropip");
-      await pyodide.runPythonAsync(`
-import micropip
-await micropip.install("Pillow")
-`);
+      await pyodide.loadPackage("matplotlib");  // also loads numpy + Pillow
       await pyodide.runPythonAsync(PYTHON_ARTWORK_SOURCE);
       statusText.textContent = "Python ready";
       return pyodide;
+    }
+
+    // Python exceptions arrive as long tracebacks; show just the last line.
+    function friendlyError(error) {
+      const lines = String(error && error.message || error).trim().split("\n");
+      return lines[lines.length - 1].replace(/^ValueError:\s*/, "");
     }
 
     async function handleFile(file) {
@@ -291,7 +386,6 @@ await micropip.install("Pillow")
 
       const buffer = await file.arrayBuffer();
       uploadedZipBytes = new Uint8Array(buffer);
-      uploadedFileName = file.name.replace(/\.zip$/i, "") + "-artwork.zip";
       fileName.textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
       generateButton.disabled = false;
     }
@@ -317,14 +411,13 @@ await micropip.install("Pillow")
         const runtime = await initialisePyodide();
         runtime.globals.set("zip_bytes", uploadedZipBytes);
 
-        // Generate a low-resolution image through the exact same Python function.
+        // Low-resolution preview through the same Python function.
         const pngBytes = await runtime.runPythonAsync(`
 result = generate_artwork(zip_bytes, 1200, 900)
 bytes(result)
 `);
-        const normalBytes = new Uint8Array(pngBytes);
-        const blob = new Blob([normalBytes], { type: "image/png" });
-        previewDataUrl = URL.createObjectURL(blob);
+        const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+        const url = URL.createObjectURL(blob);
 
         const image = new Image();
         image.onload = () => {
@@ -345,27 +438,23 @@ bytes(result)
           ctx.strokeText("PREVIEW", canvas.width / 2, canvas.height / 2);
           ctx.fillText("PREVIEW", canvas.width / 2, canvas.height / 2);
           ctx.restore();
-
-          canvas.toBlob(watermarkedBlob => {
-            if (watermarkedBlob) previewDataUrl = URL.createObjectURL(watermarkedBlob);
-          }, "image/png");
+          URL.revokeObjectURL(url);
         };
-        image.src = URL.createObjectURL(blob);
+        image.src = url;
 
         statusText.textContent = "Preview generated";
 
         if (STRIPE_PAYMENT_LINK.includes("REPLACE_ME")) {
-          checkoutLink.removeAttribute("href");
           checkoutLink.href = "#";
           checkoutLink.title = "Add your Stripe Payment Link in index.html";
         } else {
           checkoutLink.href = STRIPE_PAYMENT_LINK;
         }
-        checkoutLink.style.display = "inline-grid";
+        if (!isPaidReturn()) checkoutLink.style.display = "inline-grid";
       } catch (error) {
         console.error(error);
         statusText.textContent = "Could not generate preview";
-        alert("Python artwork generation failed. Check the browser console and your Python function.");
+        alert("Could not create the artwork: " + friendlyError(error));
       } finally {
         generateButton.disabled = false;
         generateButton.textContent = "Generate preview";
@@ -373,7 +462,10 @@ bytes(result)
     });
 
     downloadHighResButton.addEventListener("click", async () => {
-      if (!uploadedZipBytes) return;
+      if (!uploadedZipBytes) {
+        alert("Please upload your ZIP file again, then click Download.");
+        return;
+      }
       downloadHighResButton.disabled = true;
       downloadHighResButton.textContent = "Generating high-resolution PNG…";
       statusText.textContent = "Rendering 300 DPI artwork…";
@@ -385,13 +477,14 @@ bytes(result)
 result = generate_artwork(zip_bytes, 3000, 2400)
 bytes(result)
 `);
-        highResolutionBytes = new Uint8Array(pngBytes);
-        const blob = new Blob([highResolutionBytes], { type: "image/png" });
-        downloadFile(URL.createObjectURL(blob), "garmin-artwork-high-resolution.png");
+        const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+        const url = URL.createObjectURL(blob);
+        downloadFile(url, "garmin-artwork-high-resolution.png");
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
         statusText.textContent = "High-resolution PNG downloaded";
       } catch (error) {
         console.error(error);
-        alert("High-resolution generation failed. Please try again.");
+        alert("High-resolution generation failed: " + friendlyError(error));
       } finally {
         downloadHighResButton.disabled = false;
         downloadHighResButton.textContent = "Download full-resolution PNG";
