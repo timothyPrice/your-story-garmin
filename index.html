@@ -99,6 +99,35 @@
 
     footer { padding: 28px 0 38px; color: var(--muted); font-size: 12px; text-align: center; }
 
+    .loading-overlay {
+      position: fixed; inset: 0; z-index: 1000;
+      display: none; place-items: center;
+      background: rgba(245, 243, 237, 0.88);
+      backdrop-filter: blur(8px);
+    }
+    .loading-overlay.active { display: grid; }
+    .loading-card {
+      width: min(420px, calc(100% - 40px)); padding: 30px;
+      border: 1px solid var(--line); border-radius: 18px;
+      background: var(--paper); box-shadow: 0 24px 70px rgba(38,54,49,.16);
+      text-align: center;
+    }
+    .loading-title { margin: 0 0 8px; font-family: Georgia, serif; font-size: 24px; }
+    .loading-message { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
+    .progress-track { height: 8px; overflow: hidden; border-radius: 999px; background: #dfe5e2; }
+    .progress-bar {
+      width: 38%; height: 100%; border-radius: inherit;
+      background: var(--forest);
+      animation: loading-progress 1.25s ease-in-out infinite;
+    }
+    @keyframes loading-progress {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(290%); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-bar { width: 100%; animation: none; }
+    }
+
     @media (max-width: 820px) {
       .hero, .creator { grid-template-columns: 1fr; }
       .hero { padding-top: 42px; }
@@ -167,6 +196,16 @@
   </main>
 
   <footer>Private by design · Your data is processed locally in your browser.</footer>
+
+  <div class="loading-overlay" id="loadingOverlay" role="status" aria-live="polite" aria-hidden="true">
+    <div class="loading-card">
+      <h2 class="loading-title" id="loadingTitle">Creating your artwork</h2>
+      <p class="loading-message" id="loadingMessage">Preparing your artwork…</p>
+      <div class="progress-track" aria-label="Artwork generation in progress">
+        <div class="progress-bar" id="progressBar"></div>
+      </div>
+    </div>
+  </div>
 
   <script>
     // -----------------------------------------------------------------------
@@ -318,6 +357,24 @@ def generate_artwork(zip_bytes, width, height):
     const downloadHighResButton = document.getElementById("downloadHighRes");
     const statusText = document.getElementById("statusText");
     const watermark = document.getElementById("watermark");
+    const loadingOverlay = document.getElementById("loadingOverlay");
+    const loadingTitle = document.getElementById("loadingTitle");
+    const loadingMessage = document.getElementById("loadingMessage");
+    const progressBar = document.getElementById("progressBar");
+
+    function showLoading(title, message) {
+      loadingTitle.textContent = title;
+      loadingMessage.textContent = message;
+      loadingOverlay.classList.add("active");
+      loadingOverlay.setAttribute("aria-hidden", "false");
+      document.body.style.overflow = "hidden";
+    }
+
+    function hideLoading() {
+      loadingOverlay.classList.remove("active");
+      loadingOverlay.setAttribute("aria-hidden", "true");
+      document.body.style.overflow = "";
+    }
 
     function drawFallbackPreview() {
       const canvas = document.getElementById("preview");
@@ -363,11 +420,11 @@ def generate_artwork(zip_bytes, width, height):
 
     async function initialisePyodide() {
       if (pyodide) return pyodide;
-      statusText.textContent = "Loading Python…";
+      statusText.textContent = "Preparing artwork engine…";
       pyodide = await loadPyodide({ indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/" });
       await pyodide.loadPackage("matplotlib");  // also loads numpy + Pillow
       await pyodide.runPythonAsync(PYTHON_ARTWORK_SOURCE);
-      statusText.textContent = "Python ready";
+      statusText.textContent = "Artwork engine ready";
       return pyodide;
     }
 
@@ -405,7 +462,8 @@ def generate_artwork(zip_bytes, width, height):
       if (!uploadedZipBytes) return;
       generateButton.disabled = true;
       generateButton.textContent = "Generating preview…";
-      statusText.textContent = "Loading Python…";
+      statusText.textContent = "Preparing artwork engine…";
+      showLoading("Creating your artwork", "Preparing and rendering the preview…");
 
       try {
         const runtime = await initialisePyodide();
@@ -425,19 +483,6 @@ bytes(result)
           const ctx = canvas.getContext("2d");
           ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
 
-          ctx.save();
-          ctx.translate(canvas.width / 2, canvas.height / 2);
-          ctx.rotate(-Math.PI / 7);
-          ctx.translate(-canvas.width / 2, -canvas.height / 2);
-          ctx.fillStyle = "rgba(255, 255, 255, 0.58)";
-          ctx.strokeStyle = "rgba(49, 86, 77, 0.16)";
-          ctx.font = "bold 58px Georgia, serif";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.lineWidth = 2;
-          ctx.strokeText("PREVIEW", canvas.width / 2, canvas.height / 2);
-          ctx.fillText("PREVIEW", canvas.width / 2, canvas.height / 2);
-          ctx.restore();
           URL.revokeObjectURL(url);
         };
         image.src = url;
@@ -458,6 +503,7 @@ bytes(result)
       } finally {
         generateButton.disabled = false;
         generateButton.textContent = "Generate preview";
+        hideLoading();
       }
     });
 
@@ -469,6 +515,7 @@ bytes(result)
       downloadHighResButton.disabled = true;
       downloadHighResButton.textContent = "Generating high-resolution PNG…";
       statusText.textContent = "Rendering 300 DPI artwork…";
+      showLoading("Preparing your download", "Generating the high-resolution PNG. This may take a moment…");
 
       try {
         const runtime = await initialisePyodide();
@@ -488,6 +535,7 @@ bytes(result)
       } finally {
         downloadHighResButton.disabled = false;
         downloadHighResButton.textContent = "Download full-resolution PNG";
+        hideLoading();
       }
     });
 
