@@ -158,7 +158,8 @@
           <h2>Your artwork</h2>
           <p class="panel-copy">The preview is free. The high-resolution, watermark-free PNG is available after checkout.</p>
           <div class="price-row"><span>High-resolution PNG</span><strong class="price">£12</strong></div>
-          <button id="downloadHighRes" type="button" style="display:none">Download full-resolution PNG</button>
+          <button id="generatePreview" type="button" disabled>Generate preview</button>
+          <a id="checkoutLink" class="button secondary" href="#" style="display:none" target="_blank" rel="noopener">Pay securely with Stripe</a>
         </div>
       </div>
     </section>
@@ -220,7 +221,7 @@ def generate_artwork(zip_bytes, width, height):
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
     const fileName = document.getElementById("fileName");
-    const downloadHighResButton = document.getElementById("downloadHighRes");
+    const generateButton = document.getElementById("generatePreview");
     const checkoutLink = document.getElementById("checkoutLink");
     const statusText = document.getElementById("statusText");
     const watermark = document.getElementById("watermark");
@@ -351,7 +352,6 @@ bytes(result)
         };
         image.src = URL.createObjectURL(blob);
 
-        downloadPreviewButton.disabled = false;
         statusText.textContent = "Preview generated";
 
         if (STRIPE_PAYMENT_LINK.includes("REPLACE_ME")) {
