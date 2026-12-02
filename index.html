@@ -186,9 +186,9 @@
         <div class="action-panel">
           <h2>Your artwork</h2>
           <p class="panel-copy">The preview is free. The high-resolution, watermark-free PNG is available after checkout.</p>
-          <div class="price-row"><span>High-resolution PNG</span><strong class="price">£12</strong></div>
+          <div class="price-row"><span>High-resolution PNG</span><strong class="price">£2</strong></div>
           <button id="generatePreview" type="button" disabled>Generate preview</button>
-          <a id="checkoutLink" class="button secondary" href="#" style="display:none" target="_blank" rel="noopener">Pay securely with Stripe</a>
+          <button id="checkoutLink" class="button secondary" type="button" style="display:none">Pay securely with Stripe</button>
           <button id="downloadHighRes" class="secondary" type="button" style="display:none">Download full-resolution PNG</button>
         </div>
       </div>
@@ -213,7 +213,16 @@
     // -----------------------------------------------------------------------
     // Create a Stripe Payment Link in Stripe Dashboard. Paste it here.
     // Payment Link success_url should return to this page: /?payment=success
-    const STRIPE_PAYMENT_LINK = "https://buy.stripe.com/REPLACE_ME";
+    const STRIPE_PAYMENT_LINK = "https://buy.stripe.com/test_28EcN4czG3YZcV13UP1oI00";
+
+    function openStripeCheckout() {
+      if (STRIPE_PAYMENT_LINK.includes("REPLACE_ME")) {
+        alert("Add your Stripe Payment Link in index.html.");
+        return;
+      }
+
+      location.assign(STRIPE_PAYMENT_LINK);
+    }
 
     // -----------------------------------------------------------------------
     // PYTHON ARTWORK
@@ -349,6 +358,57 @@ def generate_artwork(zip_bytes, width, height):
     let pyodide = null;
     let uploadedZipBytes = null;
 
+    const ARTWORK_DB_NAME = "your-story-garmin";
+    const ARTWORK_STORE_NAME = "uploads";
+
+    function openArtworkDatabase() {
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open(ARTWORK_DB_NAME, 1);
+        request.onupgradeneeded = () => {
+          const database = request.result;
+          if (!database.objectStoreNames.contains(ARTWORK_STORE_NAME)) {
+            database.createObjectStore(ARTWORK_STORE_NAME);
+          }
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+
+    async function saveUploadedArchive(file, bytes) {
+      const database = await openArtworkDatabase();
+      await new Promise((resolve, reject) => {
+        const transaction = database.transaction(ARTWORK_STORE_NAME, "readwrite");
+        transaction.objectStore(ARTWORK_STORE_NAME).put({
+          name: file.name,
+          bytes,
+          savedAt: Date.now()
+        }, "currentUpload");
+        transaction.oncomplete = resolve;
+        transaction.onerror = () => reject(transaction.error);
+      });
+      database.close();
+    }
+
+    async function restoreUploadedArchive() {
+      const database = await openArtworkDatabase();
+      const saved = await new Promise((resolve, reject) => {
+        const transaction = database.transaction(ARTWORK_STORE_NAME, "readonly");
+        const request = transaction.objectStore(ARTWORK_STORE_NAME).get("currentUpload");
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      database.close();
+
+      if (!saved || !saved.bytes) return false;
+      uploadedZipBytes = saved.bytes instanceof Uint8Array
+        ? saved.bytes
+        : new Uint8Array(saved.bytes);
+      fileName.textContent = `${saved.name} · restored after checkout`;
+      generateButton.disabled = false;
+      return true;
+    }
+
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
     const fileName = document.getElementById("fileName");
@@ -408,7 +468,8 @@ def generate_artwork(zip_bytes, width, height):
     drawFallbackPreview();
 
     function isPaidReturn() {
-      return new URLSearchParams(location.search).get("payment") === "success";
+      return new URLSearchParams(location.search).get("payment") === "success"
+        || localStorage.getItem("artworkPaymentConfirmed") === "true";
     }
 
     function enablePaidState() {
@@ -444,6 +505,13 @@ def generate_artwork(zip_bytes, width, height):
       const buffer = await file.arrayBuffer();
       uploadedZipBytes = new Uint8Array(buffer);
       fileName.textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
+
+      try {
+        await saveUploadedArchive(file, uploadedZipBytes);
+      } catch (error) {
+        console.warn("Could not persist the uploaded archive:", error);
+      }
+
       generateButton.disabled = false;
     }
 
@@ -489,13 +557,10 @@ bytes(result)
 
         statusText.textContent = "Preview generated";
 
-        if (STRIPE_PAYMENT_LINK.includes("REPLACE_ME")) {
-          checkoutLink.href = "#";
-          checkoutLink.title = "Add your Stripe Payment Link in index.html";
-        } else {
-          checkoutLink.href = STRIPE_PAYMENT_LINK;
+        if (!isPaidReturn()) {
+          checkoutLink.style.display = "inline-grid";
+          checkoutLink.onclick = openStripeCheckout;
         }
-        if (!isPaidReturn()) checkoutLink.style.display = "inline-grid";
       } catch (error) {
         console.error(error);
         statusText.textContent = "Could not generate preview";
@@ -548,7 +613,25 @@ bytes(result)
       anchor.remove();
     }
 
-    if (isPaidReturn()) enablePaidState();
+    async function initialisePaidReturn() {
+      if (!isPaidReturn()) return;
+
+      try {
+        const restored = await restoreUploadedArchive();
+        enablePaidState();
+
+        if (restored) {
+          statusText.textContent = "Your artwork is unlocked and ready";
+        } else {
+          statusText.textContent = "Payment confirmed — upload the ZIP again to generate it";
+        }
+      } catch (error) {
+        console.warn("Could not restore the uploaded archive:", error);
+        enablePaidState();
+      }
+    }
+
+    initialisePaidReturn();
   </script>
 </body>
 </html>

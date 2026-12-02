@@ -40,16 +40,20 @@ The page calls:
 
 Keep generated preview and high-resolution variants in the function. `Pillow` is loaded automatically in Pyodide.
 
-## Configure Stripe
+## Configure Stripe popup checkout
 
 1. Create a Stripe Payment Link for the artwork product.
-2. Set its success URL to:
+2. Set the success URL to:
 
 ```text
-https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/?payment=success
+https://YOUR-USERNAME.github.io/YOUR-REPOSITORY/?payment=success&popup=1
 ```
 
 3. Replace `STRIPE_PAYMENT_LINK` in `index.html` with that Payment Link URL.
+4. In Stripe Dashboard, set a fixed price of £12 or update the displayed price in the HTML.
+5. Publish over HTTPS. Stripe Checkout and IndexedDB require a secure browser context.
+
+The page opens the Payment Link in a popup. After a successful return, the popup notifies the main page and the high-resolution download button becomes available.
 
 ## Important payment limitation
 
