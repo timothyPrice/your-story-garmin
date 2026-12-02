@@ -134,6 +134,26 @@
       .upload-panel { border-right: 0; border-bottom: 1px solid rgba(29,41,38,.09); }
       .upload-panel, .action-panel { padding: 28px; }
     }
+
+    body.paid-view header,
+    body.paid-view footer,
+    body.paid-view .hero > div:first-child,
+    body.paid-view .creator { display: none; }
+    body.paid-view .hero {
+      min-height: 100vh;
+      grid-template-columns: 1fr;
+      place-items: center;
+      padding: 36px 0;
+    }
+    body.paid-view .preview-card { width: min(900px, 100%); }
+    body.paid-view .preview-toolbar,
+    body.paid-view .watermark { display: none; }
+
+    @media (max-width: 820px) {
+      body.paid-view .hero {
+        padding-top: 24px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -161,6 +181,9 @@
         <div class="canvas-wrap">
           <canvas id="preview" width="1200" height="900"></canvas>
           <div class="watermark" id="watermark">PREVIEW</div>
+        </div>
+        <div id="paidActions" style="display:none; padding:18px;">
+          <button id="paidDownloadHighRes" type="button">Download full-resolution PNG</button>
         </div>
       </div>
     </section>
@@ -212,7 +235,7 @@
     // CONFIGURATION
     // -----------------------------------------------------------------------
     // Create a Stripe Payment Link in Stripe Dashboard. Paste it here.
-    // Payment Link success_url should return to this page: /?payment=success
+    // Payment Link success_url should return to: /?payment=success&popup=1
     const STRIPE_PAYMENT_LINK = "https://buy.stripe.com/test_28EcN4czG3YZcV13UP1oI00";
 
     function openStripeCheckout() {
@@ -221,7 +244,11 @@
         return;
       }
 
-      location.assign(STRIPE_PAYMENT_LINK);
+      window.open(
+        STRIPE_PAYMENT_LINK,
+        "stripeCheckout",
+        "popup=yes,width=520,height=720,resizable=yes,scrollbars=yes"
+      );
     }
 
     // -----------------------------------------------------------------------
@@ -415,6 +442,7 @@ def generate_artwork(zip_bytes, width, height):
     const generateButton = document.getElementById("generatePreview");
     const checkoutLink = document.getElementById("checkoutLink");
     const downloadHighResButton = document.getElementById("downloadHighRes");
+    const paidDownloadHighResButton = document.getElementById("paidDownloadHighRes");
     const statusText = document.getElementById("statusText");
     const watermark = document.getElementById("watermark");
     const loadingOverlay = document.getElementById("loadingOverlay");
@@ -472,11 +500,25 @@ def generate_artwork(zip_bytes, width, height):
         || localStorage.getItem("artworkPaymentConfirmed") === "true";
     }
 
+    function isPopupSuccess() {
+      return new URLSearchParams(location.search).get("payment") === "success"
+        && new URLSearchParams(location.search).get("popup") === "1";
+    }
+
+    function completePopupSuccess() {
+      localStorage.setItem("artworkPaymentConfirmed", "true");
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage({ type: "artworkPaymentSuccess" }, location.origin);
+      }
+    }
+
     function enablePaidState() {
       watermark.style.display = "none";
       statusText.textContent = "High-resolution unlocked";
       checkoutLink.style.display = "none";
-      downloadHighResButton.style.display = "inline-grid";
+      downloadHighResButton.style.display = "none";
+      document.body.classList.add("paid-view");
+      document.getElementById("paidActions").style.display = "block";
     }
 
     async function initialisePyodide() {
@@ -604,6 +646,10 @@ bytes(result)
       }
     });
 
+    paidDownloadHighResButton.addEventListener("click", () => {
+      downloadHighResButton.click();
+    });
+
     function downloadFile(url, filename) {
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -621,6 +667,10 @@ bytes(result)
         enablePaidState();
 
         if (restored) {
+          statusText.textContent = "Restoring your preview…";
+          showLoading("Restoring your artwork", "Loading the saved archive and rebuilding the preview…");
+          await renderRestoredPreview();
+          hideLoading();
           statusText.textContent = "Your artwork is unlocked and ready";
         } else {
           statusText.textContent = "Payment confirmed — upload the ZIP again to generate it";
@@ -631,7 +681,51 @@ bytes(result)
       }
     }
 
+    async function renderRestoredPreview() {
+      if (!uploadedZipBytes) return false;
+
+      try {
+        const runtime = await initialisePyodide();
+        runtime.globals.set("zip_bytes", uploadedZipBytes);
+        const pngBytes = await runtime.runPythonAsync(`
+result = generate_artwork(zip_bytes, 1200, 900)
+bytes(result)
+`);
+        const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+        const url = URL.createObjectURL(blob);
+        const image = new Image();
+
+        await new Promise((resolve, reject) => {
+          image.onload = () => {
+            const canvas = document.getElementById("preview");
+            canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+            resolve();
+          };
+          image.onerror = reject;
+          image.src = url;
+        });
+        return true;
+      } catch (error) {
+        console.error(error);
+        return false;
+      }
+    }
+
     initialisePaidReturn();
+
+    if (isPopupSuccess()) {
+      completePopupSuccess();
+      setTimeout(initialisePaidReturn, 500);
+    }
+
+    window.addEventListener("message", event => {
+      if (event.origin !== location.origin) return;
+      if (event.data?.type !== "artworkPaymentSuccess") return;
+
+      localStorage.setItem("artworkPaymentConfirmed", "true");
+      initialisePaidReturn();
+    });
   </script>
 </body>
 </html>
