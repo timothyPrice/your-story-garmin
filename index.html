@@ -382,8 +382,10 @@ def generate_artwork(zip_bytes, width, height):
     return out.getvalue()
 `;
 
-    let pyodide = null;
+    let pyodidePromise = null;     // shared, so Python is only ever loaded once
     let uploadedZipBytes = null;
+    let highResBlob = null;        // the one-and-only render (3000 x 2400 PNG)
+    let paidRestorePromise = null;
 
     const ARTWORK_DB_NAME = "your-story-garmin";
     const ARTWORK_STORE_NAME = "uploads";
@@ -434,6 +436,29 @@ def generate_artwork(zip_bytes, width, height):
       fileName.textContent = `${saved.name} · restored after checkout`;
       generateButton.disabled = false;
       return true;
+    }
+
+    // ---- Cached high-resolution render (survives the Stripe redirect/popup) ----
+    async function withStore(mode, action) {
+      const database = await openArtworkDatabase();
+      try {
+        return await new Promise((resolve, reject) => {
+          const transaction = database.transaction(ARTWORK_STORE_NAME, mode);
+          const request = action(transaction.objectStore(ARTWORK_STORE_NAME));
+          transaction.oncomplete = () => resolve(request ? request.result : undefined);
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error);
+        });
+      } finally {
+        database.close();
+      }
+    }
+
+    const saveHighRes = blob => withStore("readwrite", store => store.put({ blob, savedAt: Date.now() }, "highRes"));
+    const clearHighRes = () => withStore("readwrite", store => store.delete("highRes"));
+    async function loadHighRes() {
+      const saved = await withStore("readonly", store => store.get("highRes"));
+      return saved && saved.blob instanceof Blob ? saved.blob : null;
     }
 
     const dropzone = document.getElementById("dropzone");
@@ -521,14 +546,85 @@ def generate_artwork(zip_bytes, width, height):
       document.getElementById("paidActions").style.display = "block";
     }
 
-    async function initialisePyodide() {
-      if (pyodide) return pyodide;
-      statusText.textContent = "Preparing artwork engine…";
-      pyodide = await loadPyodide({ indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/" });
-      await pyodide.loadPackage("matplotlib");  // also loads numpy + Pillow
-      await pyodide.runPythonAsync(PYTHON_ARTWORK_SOURCE);
-      statusText.textContent = "Artwork engine ready";
-      return pyodide;
+    // Loads Python once. Calling it again (or while it is still loading) returns
+    // the same promise, so it is safe to call it early to "warm up".
+    function initialisePyodide() {
+      if (!pyodidePromise) {
+        pyodidePromise = (async () => {
+          statusText.textContent = "Preparing artwork engine…";
+          const runtime = await loadPyodide({ indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/" });
+          await runtime.loadPackage("matplotlib");  // also loads numpy + Pillow
+          await runtime.runPythonAsync(PYTHON_ARTWORK_SOURCE);
+          statusText.textContent = "Artwork engine ready";
+          return runtime;
+        })();
+        pyodidePromise.catch(() => { pyodidePromise = null; });  // allow a retry
+      }
+      return pyodidePromise;
+    }
+
+    // Python returns PNG bytes as a PyProxy; copy them out in one go.
+    function pythonBytesToBlob(proxy) {
+      let bytes;
+      if (proxy && typeof proxy.getBuffer === "function") {
+        const buffer = proxy.getBuffer();
+        bytes = buffer.data.slice();
+        buffer.release();
+        proxy.destroy();
+      } else {
+        bytes = new Uint8Array(proxy);
+      }
+      return new Blob([bytes], { type: "image/png" });
+    }
+
+    // THE single place Python runs. Renders once at full size, then caches the
+    // PNG in memory and in IndexedDB. Everything else (preview, download,
+    // return from Stripe) reuses it.
+    async function ensureHighRes() {
+      if (highResBlob) return highResBlob;
+
+      try {
+        const stored = await loadHighRes();
+        if (stored) return (highResBlob = stored);
+      } catch (error) {
+        console.warn("Could not read the cached artwork:", error);
+      }
+
+      if (!uploadedZipBytes) return null;
+
+      const runtime = await initialisePyodide();
+      runtime.globals.set("zip_bytes", uploadedZipBytes);
+      const proxy = await runtime.runPythonAsync(`
+result = generate_artwork(zip_bytes, 3000, 2400)
+bytes(result)
+`);
+      highResBlob = pythonBytesToBlob(proxy);
+
+      try {
+        await saveHighRes(highResBlob);
+      } catch (error) {
+        console.warn("Could not cache the artwork:", error);
+      }
+      return highResBlob;
+    }
+
+    // Preview = the cached full-size render, scaled down onto the canvas.
+    async function drawPreviewFromBlob(blob) {
+      const url = URL.createObjectURL(blob);
+      try {
+        const image = new Image();
+        await new Promise((resolve, reject) => {
+          image.onload = resolve;
+          image.onerror = reject;
+          image.src = url;
+        });
+        const canvas = document.getElementById("preview");
+        const ctx = canvas.getContext("2d");
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     }
 
     // Python exceptions arrive as long tracebacks; show just the last line.
@@ -548,13 +644,20 @@ def generate_artwork(zip_bytes, width, height):
       uploadedZipBytes = new Uint8Array(buffer);
       fileName.textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
 
+      // A new upload invalidates any previous render.
+      highResBlob = null;
       try {
+        await clearHighRes();
         await saveUploadedArchive(file, uploadedZipBytes);
       } catch (error) {
         console.warn("Could not persist the uploaded archive:", error);
       }
 
       generateButton.disabled = false;
+
+      // Start loading Python now, while the person reads the page, so the
+      // preview is faster when they click.
+      initialisePyodide().catch(error => console.warn("Python warm-up failed:", error));
     }
 
     ["dragenter", "dragover"].forEach(type => dropzone.addEventListener(type, event => {
@@ -576,26 +679,9 @@ def generate_artwork(zip_bytes, width, height):
       showLoading("Creating your artwork", "Preparing and rendering the preview…");
 
       try {
-        const runtime = await initialisePyodide();
-        runtime.globals.set("zip_bytes", uploadedZipBytes);
-
-        // Low-resolution preview through the same Python function.
-        const pngBytes = await runtime.runPythonAsync(`
-result = generate_artwork(zip_bytes, 1200, 900)
-bytes(result)
-`);
-        const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
-        const url = URL.createObjectURL(blob);
-
-        const image = new Image();
-        image.onload = () => {
-          const canvas = document.getElementById("preview");
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-
-          URL.revokeObjectURL(url);
-        };
-        image.src = url;
+        // Python runs here, once, at full size. The preview is scaled from it.
+        const blob = await ensureHighRes();
+        await drawPreviewFromBlob(blob);
 
         statusText.textContent = "Preview generated";
 
@@ -615,23 +701,17 @@ bytes(result)
     });
 
     downloadHighResButton.addEventListener("click", async () => {
-      if (!uploadedZipBytes) {
-        alert("Please upload your ZIP file again, then click Download.");
-        return;
-      }
       downloadHighResButton.disabled = true;
-      downloadHighResButton.textContent = "Generating high-resolution PNG…";
-      statusText.textContent = "Rendering 300 DPI artwork…";
-      showLoading("Preparing your download", "Generating the high-resolution PNG. This may take a moment…");
+      downloadHighResButton.textContent = "Preparing download…";
 
       try {
-        const runtime = await initialisePyodide();
-        runtime.globals.set("zip_bytes", uploadedZipBytes);
-        const pngBytes = await runtime.runPythonAsync(`
-result = generate_artwork(zip_bytes, 3000, 2400)
-bytes(result)
-`);
-        const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
+        // Normally instant: reuses the render made for the preview.
+        if (!highResBlob) showLoading("Preparing your download", "Loading your artwork…");
+        const blob = await ensureHighRes();
+        if (!blob) {
+          alert("We couldn't find your artwork. Please upload your ZIP file again.");
+          return;
+        }
         const url = URL.createObjectURL(blob);
         downloadFile(url, "garmin-artwork-high-resolution.png");
         setTimeout(() => URL.revokeObjectURL(url), 10000);
@@ -659,56 +739,43 @@ bytes(result)
       anchor.remove();
     }
 
-    async function initialisePaidReturn() {
-      if (!isPaidReturn()) return;
+    // After payment the cached render is simply reloaded: no Python needed.
+    // (Guarded so the several triggers below don't repeat the work.)
+    function initialisePaidReturn() {
+      if (!isPaidReturn()) return Promise.resolve();
+      if (!paidRestorePromise) {
+        paidRestorePromise = restorePaidView().finally(() => { paidRestorePromise = null; });
+      }
+      return paidRestorePromise;
+    }
+
+    async function restorePaidView() {
+      enablePaidState();
+      statusText.textContent = "Restoring your artwork…";
 
       try {
-        const restored = await restoreUploadedArchive();
-        enablePaidState();
+        // Only if the cached render is missing do we fall back to the saved ZIP
+        // (and then Python runs once, exactly as it would have for the preview).
+        let blob = highResBlob;
+        if (!blob) {
+          try { blob = await loadHighRes(); } catch (error) { console.warn(error); }
+        }
+        if (!blob && await restoreUploadedArchive()) {
+          showLoading("Restoring your artwork", "Rebuilding your artwork…");
+          blob = await ensureHighRes();
+        }
 
-        if (restored) {
-          statusText.textContent = "Restoring your preview…";
-          showLoading("Restoring your artwork", "Loading the saved archive and rebuilding the preview…");
-          await renderRestoredPreview();
-          hideLoading();
+        if (blob) {
+          highResBlob = blob;
+          await drawPreviewFromBlob(blob);
           statusText.textContent = "Your artwork is unlocked and ready";
         } else {
           statusText.textContent = "Payment confirmed — upload the ZIP again to generate it";
         }
       } catch (error) {
-        console.warn("Could not restore the uploaded archive:", error);
-        enablePaidState();
-      }
-    }
-
-    async function renderRestoredPreview() {
-      if (!uploadedZipBytes) return false;
-
-      try {
-        const runtime = await initialisePyodide();
-        runtime.globals.set("zip_bytes", uploadedZipBytes);
-        const pngBytes = await runtime.runPythonAsync(`
-result = generate_artwork(zip_bytes, 1200, 900)
-bytes(result)
-`);
-        const blob = new Blob([new Uint8Array(pngBytes)], { type: "image/png" });
-        const url = URL.createObjectURL(blob);
-        const image = new Image();
-
-        await new Promise((resolve, reject) => {
-          image.onload = () => {
-            const canvas = document.getElementById("preview");
-            canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
-            URL.revokeObjectURL(url);
-            resolve();
-          };
-          image.onerror = reject;
-          image.src = url;
-        });
-        return true;
-      } catch (error) {
-        console.error(error);
-        return false;
+        console.warn("Could not restore the artwork:", error);
+      } finally {
+        hideLoading();
       }
     }
 
